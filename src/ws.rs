@@ -1,4 +1,4 @@
-use crate::config::{clear_token, load_token, normalize_server_url, save_config, save_token};
+use crate::config::{clear_token, load_token, normalize_server_url, save_token};
 use crate::oauth::{login_with_oauth, revoke_token};
 use crate::protocol::{
     ClientMessage, Command, ConnectionStatus, PendingApproval, ServerMessage, CONNECTOR_VERSION,
@@ -15,6 +15,15 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
+
+#[cfg(not(test))]
+use crate::config::save_config;
+
+// WebSocket tests switch modes without overwriting the user's actual config.
+#[cfg(test)]
+fn save_config(_: &crate::config::Config) -> Result<(), String> {
+    Ok(())
+}
 
 struct PendingEntry {
     action: String,
@@ -166,6 +175,7 @@ async fn serve(
                 (s.config.clone(), t)
             };
             let hello = ClientMessage::Hello {
+                supports_auto: true,
                 protocol: PROTOCOL_VERSION,
                 device_id: &cfg.device_id,
                 hostname: &hostname(),
@@ -187,6 +197,7 @@ async fn serve(
         let mut telemetry_tick = tokio::time::interval(std::time::Duration::from_secs(5));
         telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut review_id: Option<String> = None;
         let mut welcomed = false;
         let mut heard = tokio::time::Instant::now();
         let mut reconnect_now = false;
@@ -233,7 +244,7 @@ async fn serve(
                                         welcomed = true;
                                         s.config.select_account(&user.id);
                                         if s.config.mode == crate::protocol::PermissionMode::FullAccess {
-                                            if let Ok(json) = serde_json::to_string(&ClientMessage::ModeChanged { mode: s.config.mode }) {
+                                            if let Ok(json) = serde_json::to_string(&ClientMessage::ModeChanged { mode: s.config.mode, review_id: None }) {
                                                 let _ = out_tx.send(json);
                                             }
                                         }
@@ -255,14 +266,22 @@ async fn serve(
                                         should_connect = false;
                                         break;
                                     }
-                                    ServerMessage::SetMode { mode } => {
+                                    ServerMessage::SetMode { mode, review_id: next, review_model } => {
+                                        let auto = mode == crate::protocol::PermissionMode::Auto;
+                                        if auto && (next.as_deref().unwrap_or_default().is_empty() || review_model.as_deref().unwrap_or_default().is_empty()) {
+                                            continue;
+                                        }
+                                        review_id = if auto { next } else { None };
                                         let mut s = state.lock().unwrap();
                                         s.config.mode = mode;
                                         let _ = save_config(&s.config);
-                                        if let Ok(json) = serde_json::to_string(&ClientMessage::ModeChanged { mode }) {
+                                        if let Ok(json) = serde_json::to_string(&ClientMessage::ModeChanged { mode, review_id: review_id.as_deref() }) {
                                             let _ = out_tx.send(json);
                                         }
                                         s.push_log(format!("网页端切换权限模式为：{}", mode.label()));
+                                        if auto {
+                                            s.push_log(format!("本次连接的审批模型：{}", review_model.unwrap_or_default()));
+                                        }
                                         s.notify_ui(WM_APP_REFRESH);
                                     }
                                     ServerMessage::ApprovalRequest { call_id, action, input, summary } => {
@@ -311,9 +330,14 @@ async fn serve(
                                             }
                                         }
                                     }
-                                    ServerMessage::ToolRequest { call_id, action, input, summary } => {
+                                    ServerMessage::ToolRequest { call_id, action, input, summary, review_id: reviewed } => {
                                         let local_mode = state.lock().unwrap().config.mode;
-                                        if local_mode == crate::protocol::PermissionMode::Approve {
+                                        let allowed = match local_mode {
+                                            crate::protocol::PermissionMode::Approve => false,
+                                            crate::protocol::PermissionMode::Auto => review_id.is_some() && reviewed == review_id,
+                                            crate::protocol::PermissionMode::FullAccess => reviewed.is_none(),
+                                        };
+                                        if !allowed {
                                             // Stale server mode: reject the unapproved request.
                                             let result = ClientMessage::ToolResult {
                                                 call_id: &call_id, success: false,
@@ -398,6 +422,7 @@ async fn serve(
                             break;
                         }
                         Command::SetMode(mode) => {
+                            review_id = None;
                             {
                                 let mut s = state.lock().unwrap();
                                 s.config.mode = mode;
@@ -405,7 +430,7 @@ async fn serve(
                                 s.push_log(format!("切换权限模式为：{}", mode.label()));
                                 s.notify_ui(WM_APP_REFRESH);
                             }
-                            if welcomed { if let Ok(json) = serde_json::to_string(&ClientMessage::ModeChanged { mode }) {
+                            if welcomed { if let Ok(json) = serde_json::to_string(&ClientMessage::ModeChanged { mode, review_id: review_id.as_deref() }) {
                                 let _ = out_tx.send(json);
                             } }
                         }
@@ -470,6 +495,9 @@ async fn serve(
         cancel_all(&cancel_map);
         {
             let mut s = state.lock().unwrap();
+            if s.config.mode == crate::protocol::PermissionMode::Auto {
+                s.config.mode = crate::protocol::PermissionMode::Approve;
+            }
             s.pending.clear();
             s.active_calls.clear();
             if let Some(reason) = disconnect_reason {
@@ -696,8 +724,20 @@ mod tests {
     use serde_json::json;
     use tokio::time::{timeout, Duration};
 
+    async fn next_control(
+        hub: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) -> Value {
+        loop {
+            let msg = hub.next().await.unwrap().unwrap().into_text().unwrap();
+            let msg: Value = serde_json::from_str(&msg).unwrap();
+            if msg["type"] != "telemetry" {
+                return msg;
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn desktop_waits_for_hub_and_honors_web_denial() {
+    async fn desktop_checks_auto_grants_and_waits_for_manual_decisions() {
         timeout(Duration::from_secs(8), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let cfg = Config {
@@ -712,29 +752,45 @@ mod tests {
             let hello = hub.next().await.unwrap().unwrap().into_text().unwrap();
             assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["type"], "hello");
             hub.send(Message::Text(json!({"type":"welcome", "user":{"id":"1","name":"test"}, "server_time":1}).to_string())).await.unwrap();
+            // Each web selection gets a fresh grant. Missing and stale grants must
+            // fail without dispatch, including after leaving Auto Mode locally.
+            assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["supports_auto"], true);
+            for (id, grant, expected) in [
+                ("missing", None, false),
+                ("current", Some("r1"), true),
+                ("stale", Some("r1"), false),
+                ("disabled", Some("r2"), false),
+            ] {
+                if id == "missing" || id == "stale" {
+                    let next = if id == "missing" { "r1" } else { "r2" };
+                    hub.send(Message::Text(json!({"type":"set_mode","mode":"auto","review_id":next,"review_model":"sdk:test:model"}).to_string())).await.unwrap();
+                    let ack = next_control(&mut hub).await;
+                    assert_eq!(ack, json!({"type":"mode_changed","mode":"auto","review_id":next}));
+                    let saved = serde_json::to_value(&state.lock().unwrap().config).unwrap();
+                    assert_eq!(saved["mode"], "approve");
+                }
+                if id == "disabled" {
+                    tx.send(Command::SetMode(crate::protocol::PermissionMode::Approve)).unwrap();
+                    assert_eq!(next_control(&mut hub).await["mode"], "approve");
+                }
+                hub.send(Message::Text(json!({"type":"tool_request","action":"sysinfo","input":{},"summary":"info","call_id":id,"review_id":grant}).to_string())).await.unwrap();
+                let result=next_control(&mut hub).await;
+                assert_eq!(result["call_id"], id);
+                assert_eq!(result["success"], expected);
+            }
             for (id, decision) in [("first", "deny"), ("second", "approve")] {
                 hub.send(Message::Text(json!({"type":"approval_request", "action":"exec", "input":{"command":"echo ok","shell":"cmd"}, "summary":"echo", "call_id":id}).to_string())).await.unwrap();
                 while state.lock().unwrap().pending.is_empty() { tokio::task::yield_now().await; }
                 tx.send(Command::DecideApproval {call_id:id.into(), approve:true}).unwrap();
-                loop {
-                    let msg = hub.next().await.unwrap().unwrap().into_text().unwrap();
-                    let msg: Value = serde_json::from_str(&msg).unwrap();
-                    if msg["type"] == "telemetry" { continue; }
-                    assert_eq!(msg["type"], "approval_decision");
-                    assert_eq!(msg["call_id"], id);
-                    break;
-                }
+                let msg = next_control(&mut hub).await;
+                assert_eq!(msg["type"], "approval_decision");
+                assert_eq!(msg["call_id"], id);
                 hub.send(Message::Text(json!({"type":"approval_resolved","by":"web","decision":decision, "call_id":id}).to_string())).await.unwrap();
             }
-            loop {
-                let msg = hub.next().await.unwrap().unwrap().into_text().unwrap();
-                let msg: Value = serde_json::from_str(&msg).unwrap();
-                if msg["type"] == "telemetry" { continue; }
-                assert_eq!(msg["type"], "tool_result");
-                assert_eq!(msg["call_id"], "second");
-                assert_eq!(msg["success"], true);
-                break;
-            }
+            let msg = next_control(&mut hub).await;
+            assert_eq!(msg["type"], "tool_result");
+            assert_eq!(msg["call_id"], "second");
+            assert_eq!(msg["success"], true);
             tx.send(Command::Shutdown).unwrap();
             client.await.unwrap();
         }).await.unwrap();

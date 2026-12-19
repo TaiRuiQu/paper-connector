@@ -103,6 +103,7 @@ Content-Type: application/json
 {
   "type": "hello",
   "protocol": 2,
+  "supports_auto": true,
   "device_id": "8f14e45fceea167a5a36dedd4bea2543",
   "hostname": "DESKTOP-TEST",
   "username": "alice",
@@ -156,6 +157,7 @@ Content-Type: application/json
 | `arch` | string | 1–64 |
 | `cwd` | string | 1–1024，当前工作目录配置 |
 | `connector_version` | string | 1–64 |
+| `supports_auto` | boolean | 可选，仅支持本次连接模型审批的客户端发送 `true` |
 | `mode` | string | `approve` 或 `full_access`；客户端初次握手固定发送 `approve` |
 | `telemetry` | object | 可省略；见 4.2，客户端总会携带 |
 
@@ -174,6 +176,8 @@ Content-Type: application/json
 ```
 
 在本地切换权限模式，或收到服务端 `set_mode` / 在 `welcome` 后恢复已保存权限时发送。
+
+Auto Mode 需原样回传 `set_mode` 中的 `review_id`，例如 `{"type":"mode_changed","mode":"auto","review_id":"r1"}`。切换到其他模式后立即清除该标识。
 
 以下字段由平台提供且必须为非空：`hostname`、`username`、`os_version`、`arch`。Windows 取自 Win32 API 与注册表；Linux 取自 `/proc/sys/kernel/hostname`、`USER`/`LOGNAME`、`/etc/os-release`（回退 `/proc/sys/kernel/osrelease`）与编译目标架构。
 
@@ -234,6 +238,14 @@ Content-Type: application/json
 
 请求切换权限模式。客户端把模式保存到配置并回复 `mode_changed`，同时在界面提示。
 
+启用 Auto Mode 时，服务端要求客户端已在 `hello` 声明 `supports_auto`，然后发送：
+
+```json
+{"type":"set_mode","mode":"auto","review_model":"sdk:provider:model","review_id":"r1"}
+```
+
+两个附加字段均须非空。客户端显示审批模型，并在本次连接内保存标识。服务端收到匹配的回执后才启用审批。重选模型会更换标识，重连后恢复逐步审批。
+
 ### 5.4 `approval_request`
 
 ```json
@@ -274,7 +286,7 @@ Content-Type: application/json
 }
 ```
 
-仅在 `full_access` 模式下由服务端发送，客户端立即执行并返回 `tool_result`。如果客户端本地模式仍是 `approve`（例如服务端模式状态滞后），客户端拒绝执行并返回：
+`full_access` 只执行不带 `review_id` 的请求。`auto` 只执行额外携带当前 `review_id` 的请求。标识绑定本次模式选择，用于避免过期授权；它并非模型判定的密码学证明，客户端仍信任服务端。模式或标识不匹配时（包括 `approve`），客户端拒绝执行并返回：
 
 ```json
 {"type":"tool_result","call_id":"c2","success":false,"text":"Approval required. Retry in approve mode."}
@@ -419,6 +431,10 @@ Content-Type: application/json
 ```
 
 运行中的调用若收到 `cancel_call`，`exec` 会终止进程树并返回失败结果；服务端也会在操作超时（请求的 `timeout_ms` 加 15 秒宽限）后发送 `cancel_call`。
+
+### 7.3 `auto` 模式
+
+网页端选择审批模型后，服务端逐项审查 `status` 以外的操作。只有风险低或用户明确授权时才发送带 `review_id` 的 `tool_request`。拒绝、超时或异常时，服务端将失败原因返回给执行模型，不下发本机操作或人工审批请求。用户仍可从客户端切换回其他模式。
 
 ## 8. 关闭码与限制
 
