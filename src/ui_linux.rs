@@ -44,7 +44,7 @@ fn print_status(state: &SharedState) {
     println!("账号：{}", g.user_name.as_deref().unwrap_or("未登录"));
     println!("服务器：{}", g.config.server_url);
     println!("工作目录：{}", g.config.cwd);
-    println!("权限模式：{}", g.config.mode.label());
+    println!("权限模式：{}（Auto Mode 请在网页端选择审批模型）", g.config.mode.label());
     let t = &g.telemetry;
     println!(
         "遥测：CPU {:.1}% | 内存 {} / {} | 磁盘 {} / {} | 运行 {} 秒 | 活动调用 {}",

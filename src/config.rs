@@ -17,11 +17,23 @@ pub const DEFAULT_SERVER_URL: &str = "https://paperagent.work";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub server_url: String,
+    #[serde(serialize_with = "persist_mode")]
     pub mode: PermissionMode,
     #[serde(default)]
     pub mode_owner: Option<(String, String)>,
     pub cwd: String,
     pub device_id: String,
+}
+
+// Auto requires a live, web-selected reviewer. Never restore it or a previous Full Access.
+fn persist_mode<S: serde::Serializer>(
+    mode: &PermissionMode,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match mode {
+        PermissionMode::Auto => PermissionMode::Approve.serialize(serializer),
+        other => other.serialize(serializer),
+    }
 }
 
 impl Default for Config {

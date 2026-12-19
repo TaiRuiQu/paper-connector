@@ -406,7 +406,7 @@ fn build_controls(hwnd: HWND, ctx: &mut UiContext) {
         hwnd,
         hi,
         "BUTTON",
-        "权限模式与工作目录",
+        "权限模式与工作目录（Auto Mode 请在网页端选择审批模型）",
         BS_GROUPBOX as u32,
         0,
         pad,
@@ -656,7 +656,12 @@ fn refresh_ui(hwnd: HWND, ctx: &mut UiContext, alert_approval: bool) {
             .as_deref()
             .map(|u| format!(" · 用户：{u}"))
             .unwrap_or_default();
-        let status_line = format!("状态：{}{}", guard.status.label(), user_part);
+        let status_line = format!(
+            "状态：{} · {}{}",
+            guard.status.label(),
+            guard.config.mode.label(),
+            user_part
+        );
         let is_connected = guard.status == ConnectionStatus::Connected;
         let is_signed_out = matches!(guard.status, ConnectionStatus::SignedOut);
         let t = &guard.telemetry;

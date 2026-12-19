@@ -10,6 +10,7 @@ pub const CONNECTOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     Approve,
+    Auto,
     FullAccess,
 }
 
@@ -17,6 +18,7 @@ impl PermissionMode {
     pub fn label(self) -> &'static str {
         match self {
             PermissionMode::Approve => "Approve（逐步审批）",
+            PermissionMode::Auto => "Auto Mode（模型审批）",
             PermissionMode::FullAccess => "Full Access（完全权限）",
         }
     }
@@ -84,6 +86,7 @@ impl ConnectionStatus {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage<'a> {
     Hello {
+        supports_auto: bool,
         protocol: u32,
         device_id: &'a str,
         hostname: &'a str,
@@ -99,6 +102,8 @@ pub enum ClientMessage<'a> {
         telemetry: &'a Telemetry,
     },
     ModeChanged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review_id: Option<&'a str>,
         mode: PermissionMode,
     },
     ApprovalDecision {
@@ -128,6 +133,8 @@ pub enum ServerMessage {
         message: String,
     },
     SetMode {
+        review_id: Option<String>,
+        review_model: Option<String>,
         mode: PermissionMode,
     },
     ApprovalRequest {
@@ -143,6 +150,7 @@ pub enum ServerMessage {
         by: String,
     },
     ToolRequest {
+        review_id: Option<String>,
         call_id: String,
         action: String,
         input: Value,
@@ -183,6 +191,7 @@ mod tests {
     #[test]
     fn test_protocol_roundtrip() {
         let hello = ClientMessage::Hello {
+            supports_auto: true,
             protocol: PROTOCOL_VERSION,
             device_id: "dev-1",
             hostname: "WIN-TEST",
